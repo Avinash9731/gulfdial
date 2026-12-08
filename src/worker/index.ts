@@ -39,7 +39,7 @@ const dataOrg = (c: any) => { const u = c.get('user'); const s = c.get('scope');
 
 // ---------- public ----------
 app.get('/api/health', c => c.json({ ok: true, time: new Date().toISOString(), uae: uaeHour(c.env.COMPLIANCE_TZ || 'Asia/Dubai').label }));
-app.post('/api/setup', async c => c.json({ seeded: await seedIfEmpty(c.env) }));
+app.all('/api/setup', async c => c.json({ seeded: await seedIfEmpty(c.env) }));
 
 app.post('/api/auth/login', async c => {
   const { email, password } = await c.req.json<any>();
