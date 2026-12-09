@@ -47,10 +47,17 @@ export default function Softphone() {
   const decline = async () => { if (call) await api(`/calls/${call.id}/end`, { body: { status: 'missed' } }).catch(() => {}); setState('idle'); setCall(null); };
   const joinRoom = async () => {
     if (!me.livekit) { toast('Add LiveKit keys to enable voice rooms', true); return; }
-    try { const t = await api('/livekit/token', { body: { room: 'team-room' } }); const { Room } = await import('livekit-client'); const r = new Room(); await r.connect(t.url, t.token); await r.localParticipant.setMicrophoneEnabled(true);
-      r.on('trackSubscribed' as any, (tr: any) => { if (tr.kind === 'audio') { const el = tr.attach(); document.body.appendChild(el); } }); setRoom(r); setRoomOn(true); toast('Joined team voice room'); } catch (e: any) { toast('Could not join: ' + e.message, true); }
+    try { const t = await api('/livekit/token', { body: { room: 'team-room' } }); const { Room, RoomEvent, Track } = await import('livekit-client'); const r = new Room({ audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const play = (tr: any) => { if (tr.kind === Track.Kind.Audio) { const el = tr.attach() as HTMLMediaElement; el.setAttribute('data-lk', '1'); document.body.appendChild(el); el.play?.().catch(() => {}); } };
+      r.on(RoomEvent.TrackSubscribed, (tr: any) => play(tr));
+      r.on(RoomEvent.TrackUnsubscribed, (tr: any) => { tr.detach().forEach((e: Element) => e.remove()); });
+      r.on(RoomEvent.AudioPlaybackStatusChanged, () => { if (!r.canPlaybackAudio) r.startAudio().catch(() => {}); });
+      r.on(RoomEvent.ParticipantConnected, (pt: any) => toast(pt.name + ' joined the room'));
+      await r.connect(t.url, t.token); await r.startAudio();
+      r.remoteParticipants.forEach((pt: any) => pt.trackPublications.forEach((pub: any) => { if (pub.track) play(pub.track); }));
+      await r.localParticipant.setMicrophoneEnabled(true); setRoom(r); setRoomOn(true); toast(`Joined team voice room (${r.remoteParticipants.size} already inside)`); } catch (e: any) { toast('Could not join: ' + e.message, true); }
   };
-  const leaveRoom = async () => { await room?.disconnect(); setRoom(null); setRoomOn(false); };
+  const leaveRoom = async () => { await room?.disconnect(); document.querySelectorAll('audio[data-lk]').forEach(e => e.remove()); setRoom(null); setRoomOn(false); };
   const press = (k: string) => setNum(n => (n + k).slice(0, 18));
   const busy = state !== 'idle';
 
