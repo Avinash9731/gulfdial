@@ -16,7 +16,7 @@ export default function Softphone() {
   const [call, setCall] = useState<Call | null>(null); const [secs, setSecs] = useState(0); const [block, setBlock] = useState(''); const [notice, setNotice] = useState('');
   const [dispo, setDispo] = useState(''); const [notes, setNotes] = useState(''); const [room, setRoom] = useState<any>(null); const [roomOn, setRoomOn] = useState(false);
   const cfg = useLoad(() => api('/config'), []); const recent = useLoad(() => api('/calls?per=10'), [state]); const team = useLoad(() => api('/users').catch(() => []), [tab]);
-  const timer = useRef<any>(); const ring = useRef<any>(); const answered = useRef(false);
+  const timer = useRef<any>(); const ring = useRef<any>(); const answered = useRef(false); const device = useRef<any>(); const conn = useRef<any>();
   useEffect(() => { if (cfg.data && fromId === '') setFromId(cfg.data.numbers[0]?.id || ''); }, [cfg.data]);
   useEffect(() => () => { clearInterval(timer.current); clearTimeout(ring.current); }, []);
 
@@ -27,13 +27,25 @@ export default function Softphone() {
       const r = await api('/calls/dial', { body: { ...d, number_id: fromId || undefined } });
       if (!r.ok) { setBlock(r.reason); toast(r.reason, true); return; }
       setCall({ id: r.id, to: d.to, name: d.contact_name, from: r.from, dir: 'outbound', ctx: d }); setNotice(r.notice || ''); setState('ringing'); answered.current = false;
-      ring.current = setTimeout(() => connect(), 2500);
+      if (me.twilio) { await realCall(d.to); } else ring.current = setTimeout(() => connect(), 2500);
     } catch (e: any) { toast(e.message, true); }
+  };
+  const realCall = async (to: string) => {
+    try {
+      const t = await api('/twilio/token', { body: {} }); const { Device } = await import('@twilio/voice-sdk');
+      if (device.current) device.current.destroy();
+      const dv = new Device(t.token, { codecPreferences: ['opus', 'pcmu'] as any, closeProtection: true }); device.current = dv;
+      const cn = await dv.connect({ params: { To: to } }); conn.current = cn;
+      cn.on('accept', () => connect());
+      cn.on('disconnect', () => { conn.current = null; clearInterval(timer.current); setState(s => (s === 'ringing' || s === 'connected') ? 'wrap' : s); });
+      cn.on('cancel', () => { conn.current = null; setState('wrap'); });
+      cn.on('error', (e: any) => { toast('Call error: ' + (e?.message || e?.code), true); conn.current = null; setState('wrap'); });
+    } catch (e: any) { toast('Could not place call: ' + (e?.message || e), true); setState('wrap'); }
   };
   const startRef = useRef(start); startRef.current = start;
   useEffect(() => { const h = (e: any) => startRef.current(e.detail); window.addEventListener('softphone:dial', h); return () => window.removeEventListener('softphone:dial', h); }, []);
   const connect = () => { answered.current = true; setSecs(0); setState('connected'); clearInterval(timer.current); timer.current = setInterval(() => setSecs(s => s + 1), 1000); };
-  const hangup = () => { clearTimeout(ring.current); clearInterval(timer.current); setState('wrap'); };
+  const hangup = () => { clearTimeout(ring.current); clearInterval(timer.current); try { conn.current?.disconnect(); device.current?.disconnectAll(); } catch {} setState('wrap'); };
   const finish = async (status: string) => {
     if (!call) return;
     try { await api(`/calls/${call.id}/end`, { body: { status, talk_seconds: status === 'completed' ? secs : 0, disposition: dispo || null, notes, disconnected_by: 'agent' } }); } catch (e: any) { toast(e.message, true); }
@@ -64,7 +76,7 @@ export default function Softphone() {
   return <>
     <button className={'sp-btn' + (state === 'incoming' ? ' ring' : '')} onClick={() => setOpen(o => !o)} aria-label="Open softphone">📞</button>
     {open && <div className="phone" role="dialog" aria-label="Softphone">
-      <div className="hd"><b>Softphone</b><span className="sp" style={{ flex: 1 }} /><span className="chip" style={{ borderColor: '#2dd4bf55', color: '#9be8da' }}><span className="dot available" />{me.livekit ? 'LiveKit ready' : 'Simulated lines'}</span><button className="btn sm" style={{ background: 'none', color: '#fff', borderColor: '#fff3' }} onClick={() => setOpen(false)}>–</button></div>
+      <div className="hd"><b>Softphone</b><span className="sp" style={{ flex: 1 }} /><span className="chip" style={{ borderColor: '#2dd4bf55', color: '#9be8da' }}><span className="dot available" />{me.twilio ? 'Live calls on' : me.livekit ? 'LiveKit ready' : 'Simulated lines'}</span><button className="btn sm" style={{ background: 'none', color: '#fff', borderColor: '#fff3' }} onClick={() => setOpen(false)}>–</button></div>
       <div className="bd">
         {state === 'idle' && <>
           <div className="tabs">{(['keypad', 'team', 'recent'] as const).map(x => <button key={x} className={tab === x ? 'on' : ''} onClick={() => setTab(x)}>{x[0].toUpperCase() + x.slice(1)}</button>)}</div>
@@ -89,7 +101,7 @@ export default function Softphone() {
         {(state === 'ringing' || state === 'connected') && call && <div className="callbig">
           <div className="mute">{state === 'ringing' ? 'Calling…' : call.dir === 'inbound' ? 'Inbound call' : 'Connected'}</div><div className="n">{call.name || call.to}</div>{call.name && <div className="mute">{call.to}</div>}
           <div className="t">{state === 'connected' ? fmtDur(secs) : '···'}</div>
-          {notice && <div className="notice">{notice}</div>}{!me.livekit && <div className="mute" style={{ fontSize: 11 }}>Simulated call: no carrier connected</div>}
+          {notice && <div className="notice">{notice}</div>}{!me.twilio && <div className="mute" style={{ fontSize: 11 }}>Simulated call: no carrier connected</div>}
           <button className="btn bad mt" onClick={hangup}>Hang up</button></div>}
         {state === 'wrap' && call && <div>
           <b>Wrap up</b><div className="mute">{call.name || call.to} · {answered.current ? fmtDur(secs) : 'not answered'}</div>

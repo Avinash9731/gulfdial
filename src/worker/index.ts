@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
-import { Env, hashPassword, verifyPassword, token, signJwt, normPhone, csvEscape, parseCsv } from './util';
+import { Env, hashPassword, verifyPassword, token, signJwt, normPhone, csvEscape, parseCsv, twilioSignatureOk, xmlEsc } from './util';
 import { checkOutbound, pacing, uaeHour } from './compliance';
 import { seedIfEmpty } from './seed';
 
@@ -10,7 +10,7 @@ const iso = (s: string | null) => (s ? s.replace(' ', 'T') + 'Z' : s);
 const isAdmin = (u: any) => u.role === 'super_admin' || u.role === 'admin';
 const isMgr = (u: any) => isAdmin(u) || u.role === 'manager';
 const ph = (n: number) => Array(n).fill('?').join(',');
-const PUBLIC = new Set(['/api/health', '/api/auth/login', '/api/setup']);
+const PUBLIC = new Set(['/api/health', '/api/auth/login', '/api/setup', '/api/twilio/voice']);
 
 app.onError((e, c) => { console.error(e); return c.json({ error: e.message || 'Server error' }, 500); });
 
@@ -62,7 +62,7 @@ app.get('/api/auth/me', async c => {
   const u = c.get('user'); const org = await homeOrg(c);
   const unread = await c.env.DB.prepare('SELECT COUNT(*) c FROM notifications WHERE user_id = ? AND read = 0').bind(u.id).first<any>();
   const { sid, ...rest } = u;
-  return c.json({ user: rest, org, unread: unread.c, livekit: !!(c.env.LIVEKIT_URL && c.env.LIVEKIT_API_KEY && c.env.LIVEKIT_API_SECRET), uae: uaeHour(c.env.COMPLIANCE_TZ || 'Asia/Dubai').label });
+  return c.json({ user: rest, org, unread: unread.c, twilio: !!(c.env.TWILIO_ACCOUNT_SID && c.env.TWILIO_API_KEY_SID && c.env.TWILIO_API_KEY_SECRET && c.env.TWILIO_TWIML_APP_SID && c.env.TWILIO_AUTH_TOKEN && c.env.TWILIO_CALLER_ID), livekit: !!(c.env.LIVEKIT_URL && c.env.LIVEKIT_API_KEY && c.env.LIVEKIT_API_SECRET), uae: uaeHour(c.env.COMPLIANCE_TZ || 'Asia/Dubai').label });
 });
 app.post('/api/auth/heartbeat', async c => {
   const u = c.get('user'); const b = await c.req.json<any>().catch(() => ({}));
@@ -443,3 +443,20 @@ app.post('/api/livekit/token', async c => {
 
 app.notFound(c => c.req.path.startsWith('/api/') ? c.json({ error: 'Not found' }, 404) : c.env.ASSETS ? c.env.ASSETS.fetch(c.req.raw) : c.text('Not found', 404));
 export default app;
+
+// ---------- Twilio Voice (real PSTN calls from the browser) ----------
+app.post('/api/twilio/token', async c => {
+  const e = c.env; if (!(e.TWILIO_ACCOUNT_SID && e.TWILIO_API_KEY_SID && e.TWILIO_API_KEY_SECRET && e.TWILIO_TWIML_APP_SID)) return c.json({ enabled: false });
+  const u = c.get('user'); const now = Math.floor(Date.now() / 1000);
+  const jwt = await signJwt({ jti: `${e.TWILIO_API_KEY_SID}-${now}`, iss: e.TWILIO_API_KEY_SID, sub: e.TWILIO_ACCOUNT_SID, iat: now, exp: now + 3600, grants: { identity: `u${u.id}`, voice: { outgoing: { application_sid: e.TWILIO_TWIML_APP_SID } } } }, e.TWILIO_API_KEY_SECRET, { cty: 'twilio-fpa;v=1' });
+  return c.json({ enabled: true, token: jwt });
+});
+// Twilio calls this when the browser starts a call. Validated with Twilio's signature, then dials the number.
+app.post('/api/twilio/voice', async c => {
+  const e = c.env; const form = await c.req.parseBody(); const params: Record<string, string> = {}; for (const [k, v] of Object.entries(form)) params[k] = String(v);
+  if (!e.TWILIO_AUTH_TOKEN || !(await twilioSignatureOk(e.TWILIO_AUTH_TOKEN, c.req.url, params, c.req.header('x-twilio-signature')))) return c.text('Forbidden', 403);
+  const to = normPhone(params.To || ''); const say = (m: string) => c.body(`<?xml version="1.0" encoding="UTF-8"?><Response><Say>${xmlEsc(m)}</Say><Hangup/></Response>`, 200, { 'content-type': 'text/xml' });
+  if (!/^\+\d{8,15}$/.test(to)) return say('Invalid number.');
+  if (!e.TWILIO_CALLER_ID) return say('Caller ID is not configured.');
+  return c.body(`<?xml version="1.0" encoding="UTF-8"?><Response><Dial callerId="${xmlEsc(e.TWILIO_CALLER_ID)}" answerOnBridge="true" timeout="40"><Number>${xmlEsc(to)}</Number></Dial></Response>`, 200, { 'content-type': 'text/xml' });
+});
